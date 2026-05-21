@@ -1,0 +1,35 @@
+{
+  "project_name": "VanguardM App",
+  "rules": [
+    {
+      "id": "RULE_STRICT_TYPING",
+      "severity": "CRITICAL",
+      "rule": "Enforce 100% strict TypeScript types. The use of the 'any' keyword is strictly prohibited unless wrapped in a justified eslint-disable-next-line comment.",
+      "check_command": "npx tsc --noEmit"
+    },
+    {
+      "id": "RULE_KISS_COMPLEXITY",
+      "severity": "HIGH",
+      "rule": "Keep React and helper functions simple. No single component file should exceed 150 lines. Avoid deeply nested conditional maps or large card blocks; group and factor them into sub-components.",
+      "check_command": "ast_complexity_check"
+    },
+    {
+      "id": "RULE_CREDENTIAL_SAFETY",
+      "severity": "CRITICAL",
+      "rule": "Never expose client-side secrets, database passwords, or private remote URLs in source code. All credentials must resolve via process.env.",
+      "check_command": "regex_secret_check"
+    },
+    {
+      "id": "RULE_ZERO_PLACEHOLDERS",
+      "severity": "HIGH",
+      "rule": "Do not leave TODO comments, blank helper methods, or placeholder/mock image URLs in the code of green commits.",
+      "check_command": "placeholder_search"
+    },
+    {
+      "id": "RULE_SEMANTIC_HTML",
+      "severity": "MEDIUM",
+      "rule": "Ensure all interactive elements have unique and descriptive IDs, and layouts adhere strictly to HTML5 semantic layouts.",
+      "check_command": "html_lint"
+    }
+  ]
+}
