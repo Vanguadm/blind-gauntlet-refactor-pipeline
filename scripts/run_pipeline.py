@@ -17,6 +17,10 @@ import random
 import time
 from typing import List, Dict, Any, Tuple
 
+# Skill root resolved relative to this file (scripts/ -> skill root), so resource
+# loading does not depend on the process working directory.
+_SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # ANSI Visual Color Codes (Curated Harmonies)
 C_RESET = "\033[0m"
 C_BOLD = "\033[1m"
@@ -36,8 +40,18 @@ def validate_and_sanitize_path(file_path: str, cwd: str) -> str:
     """
     abs_cwd = os.path.abspath(cwd)
     abs_target = os.path.abspath(file_path)
-    
-    if not abs_target.startswith(abs_cwd):
+
+    # Use commonpath rather than startswith: "C:\\a" startswith "C:\\ab" is a
+    # false match. normcase keeps it correct on case-insensitive Windows paths.
+    norm_cwd = os.path.normcase(abs_cwd)
+    norm_target = os.path.normcase(abs_target)
+    try:
+        within_workspace = os.path.commonpath([norm_cwd, norm_target]) == norm_cwd
+    except ValueError:
+        # Raised when paths are on different drives or mix abs/relative.
+        within_workspace = False
+
+    if not within_workspace:
         print(f"{C_RED}[Vulnerability Blocked]{C_RESET} Traversal attempt outside workspace: {file_path}")
         raise PermissionError("Directory Traversal Attempt Blocked by Sandboxing Guard!")
     
@@ -154,9 +168,13 @@ class PersonaEngine:
                     "findings": findings
                 }
             else:
-                # Real LLM API calls would be executed here, protected by the token bucket, Semaphores, and 429 catchers.
-                # To protect system credentials, we default gracefully to mock in standard local dry runs.
-                pass
+                # Live multi-agent evaluation has no model backend wired up. Fail
+                # explicitly instead of returning None (which crashed later with a
+                # cryptic TypeError when scores were aggregated).
+                raise NotImplementedError(
+                    "Live agent evaluation is not implemented - no model backend is "
+                    "configured. Re-run with --mock to use simulated scorecards."
+                )
 
 
 # --- PIPELINE STATE COORDINATOR ---
@@ -168,8 +186,8 @@ class RefactorPipeline:
         self.mock_mode = mock_mode
         self.engine = PersonaEngine()
         
-        # Load resources safely
-        self.resources_path = os.path.join(self.workspace_dir, "vanguardm-skills", "blind-gauntlet-refactor-pipeline", "resources")
+        # Load resources from the skill's own resources/ dir, independent of cwd.
+        self.resources_path = os.path.join(_SKILL_ROOT, "resources")
         self.load_resources()
 
     def load_resources(self):
@@ -331,7 +349,16 @@ async def main_async():
     print(f"  Target File : {args.file}")
     print(f"  Mock Mode   : {args.mock}")
     print(f"  Cwd         : {cwd}")
-    
+
+    # Phases that convene the persona engine require a model backend, which is not
+    # implemented. Refuse early (and clearly) instead of crashing mid-run.
+    agent_phases = {"green", "gauntlet", "merge", "all"}
+    if not args.mock and args.phase in agent_phases:
+        print(f"\n{C_RED}[Not Implemented]{C_RESET} Live agent evaluation is not wired up "
+              f"yet - the persona engine has no real model backend.")
+        print(f"  Re-run with {C_BOLD}--mock{C_RESET} to use the simulated scorecards.")
+        sys.exit(5)
+
     try:
         pipeline = RefactorPipeline(target_file=args.file, workspace_dir=cwd, mock_mode=args.mock)
     except PermissionError as pe:

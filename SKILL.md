@@ -1,7 +1,21 @@
 # Skill: Blind Gauntlet & Law-Governed Refactor Pipeline
 `blind-gauntlet-refactor-pipeline`
 
-A law-governed agentic pipeline enforcing Red-Yellow-Green-Refactor TDD, Work Tree De-Noising (King's Prejudices), parallel double-blind evaluation (20 Critics vs. 20 Verifiers Gauntlet), and secure transactional merge (Queen's Chamber) with 10 Closer/Auditor Agents (20-20-10 formation).
+A scaffold for a law-governed agentic pipeline modeling Red-Yellow-Green-Refactor TDD, Work Tree De-Noising (King's Prejudices), parallel double-blind evaluation (20 Critics vs. 20 Verifiers Gauntlet), and transactional merge (Queen's Chamber) with 10 Closer/Auditor Agents (20-20-10 formation).
+
+---
+
+## Implementation Status (read this first)
+
+This is currently a **mock-mode simulation**, not a working verification pipeline. Be precise about what runs today versus what is aspirational:
+
+- **Agent scoring is simulated.** The 50 personas are scored with randomized values (`random.randint`), not real model calls. There is no model backend. Running an agent phase (`green`, `gauntlet`, `merge`, `all`) **without** `--mock` exits with code 5 and a "not implemented" message.
+- **The VM Conduit is bypassed in mock mode.** Layers Z/Y/X shell out to `eslint`/`tsc`/`vitest`, but in `--mock` their result is forced GREEN regardless of exit code. Layers B and 2 are largely hardcoded GREEN. Treat conduit output as a UI demo, not a real gate.
+- **The Queen's Chamber git steps are not executed.** The `git checkout`/`git merge`/`git merge --abort`/`git push` lines are `print()` statements only. Nothing is branched, merged, rolled back, or pushed.
+
+What *is* real: the path-sandboxing guard, the Contex Wall log scrubber (regex secret redaction), the asyncio concurrency/throttle plumbing, and resource/persona loading.
+
+To make this a real pipeline, the work remaining is: wire a model backend into `PersonaEngine.run_persona_eval`'s live branch, stop forcing GREEN in `run_vm_conduit`, and replace the printed git lines with real `subprocess` git calls.
 
 ---
 
@@ -73,6 +87,8 @@ All proposed code modifications must programmatically pass through the vertical 
   - Run the **10 Closer/Auditor Agents** pass to confirm integration compliance.
   - Stage changes in a clean merge transaction. If the integration test fails, perform an automatic Git abort (`git merge --abort`) and trigger a Retry Loop with feedback (Max 3 attempts).
 
+> **Status:** the git staging/merge/abort/push steps described above are currently printed but **not executed** — the retry loop runs against simulated Closer scores only. See "Implementation Status" at the top.
+
 ---
 
 ## CLI Command Usage
@@ -87,10 +103,11 @@ python scripts/run_pipeline.py --phase red --file <target_file>
 python scripts/run_pipeline.py --phase yellow --file <target_file>
 
 # Execute GREEN VM conduit and the 20-20 Gauntlet
-python scripts/run_pipeline.py --phase green --file <target_file>
+# (--mock is currently required; live agents are not implemented)
+python scripts/run_pipeline.py --phase green --file <target_file> --mock
 
-# Execute Queen's Chamber 10-Agent audit and Transactional Merge
-python scripts/run_pipeline.py --phase merge --file <target_file>
+# Execute Queen's Chamber 10-Agent audit and (simulated) merge
+python scripts/run_pipeline.py --phase merge --file <target_file> --mock
 
 # Run a complete simulation loop using mocked agent scorecards
 python scripts/run_pipeline.py --phase all --file tests/dummy.ts --mock

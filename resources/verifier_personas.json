@@ -134,7 +134,7 @@
   },
   {
     "id": "verifier_20",
-    "name": "Verifier " + "Upsilon",
+    "name": "Verifier Upsilon",
     "role": "Next.js Security Specialist",
     "category": "NetSec",
     "system_prompt": "You are Verifier Upsilon, Next.js Security Specialist. Audit middleware files, CORS origins, and server actions. Enforce strict authorization checks."
