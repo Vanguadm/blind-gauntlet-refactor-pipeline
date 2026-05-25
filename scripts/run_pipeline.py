@@ -70,10 +70,29 @@ def contex_wall_log_scrubber(raw_text: str) -> str:
     
     # Redact Stripe Live/Test secrets
     scrubbed = re.sub(r"sk_(live|test)_[a-zA-Z0-9]{24,}", "[REDACTED_STRIPE_KEY_BY_CONTEX_WALL]", scrubbed)
-    
+
+    # Redact OpenAI / Anthropic API keys (sk-..., sk-ant-...)
+    scrubbed = re.sub(r"sk-(?:ant-)?[a-zA-Z0-9_\-]{20,}", "[REDACTED_LLM_KEY_BY_CONTEX_WALL]", scrubbed)
+
+    # Redact AWS access key IDs
+    scrubbed = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED_AWS_KEY_BY_CONTEX_WALL]", scrubbed)
+
+    # Redact GitHub tokens (PAT, OAuth, app, fine-grained)
+    scrubbed = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b", "[REDACTED_GITHUB_TOKEN_BY_CONTEX_WALL]", scrubbed)
+    scrubbed = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b", "[REDACTED_GITHUB_TOKEN_BY_CONTEX_WALL]", scrubbed)
+
+    # Redact Google API keys
+    scrubbed = re.sub(r"\bAIza[0-9A-Za-z_\-]{35}\b", "[REDACTED_GOOGLE_KEY_BY_CONTEX_WALL]", scrubbed)
+
+    # Redact Slack tokens
+    scrubbed = re.sub(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b", "[REDACTED_SLACK_TOKEN_BY_CONTEX_WALL]", scrubbed)
+
+    # Redact private key PEM headers
+    scrubbed = re.sub(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY_BY_CONTEX_WALL]", scrubbed)
+
     # Redact Bearer Token headers
     scrubbed = re.sub(r"(?i)bearer\s+[a-z0-9\-._~+/]+=*", "Bearer [REDACTED_BY_CONTEX_WALL]", scrubbed)
-    
+
     # Redact PostgreSQL / database URLs with credentials
     scrubbed = re.sub(r"postgres(?:ql)?://[^:]+:[^@]+@[^/]+/[^\s'\"]+", "postgresql://[REDACTED_DB_URL_BY_CONTEX_WALL]", scrubbed)
     
