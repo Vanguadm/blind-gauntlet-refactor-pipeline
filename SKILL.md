@@ -1,3 +1,17 @@
+---
+name: blind-gauntlet-refactor-pipeline
+description: >-
+  Use when the user wants to run the law-governed Blind Gauntlet
+  Red-Yellow-Green-Refactor pipeline (20 Critics + 20 Verifiers + 10 Closer/Auditors
+  gating a change through a 6-layer VM Conduit before merge), or asks to invoke the
+  20-20-10 agent formation on a target file. Trigger: /blind-gauntlet-refactor-pipeline.
+  IMPORTANT: this is currently a mock-mode simulation only — agent scoring is
+  randomized, VM Conduit gates are forced GREEN under --mock, and the Queen's Chamber
+  git merge/push steps are print() statements, not real git operations. Never report
+  its output as a real verification result; state plainly that it is simulated. See
+  "Implementation Status" below for exactly what is real vs. simulated.
+---
+
 # Skill: Blind Gauntlet & Law-Governed Refactor Pipeline
 `blind-gauntlet-refactor-pipeline`
 
