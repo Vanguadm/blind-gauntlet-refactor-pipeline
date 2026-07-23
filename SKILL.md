@@ -5,11 +5,14 @@ description: >-
   Red-Yellow-Green-Refactor pipeline (20 Critics + 20 Verifiers + 10 Closer/Auditors
   gating a change through a 6-layer VM Conduit before merge), or asks to invoke the
   20-20-10 agent formation on a target file. Trigger: /blind-gauntlet-refactor-pipeline.
-  IMPORTANT: this is currently a mock-mode simulation only — agent scoring is
+  IMPORTANT: this is still largely a mock-mode simulation — agent scoring is
   randomized, VM Conduit gates are forced GREEN under --mock, and the Queen's Chamber
-  git merge/push steps are print() statements, not real git operations. Never report
-  its output as a real verification result; state plainly that it is simulated. See
-  "Implementation Status" below for exactly what is real vs. simulated.
+  merge/push steps are print() statements, not real git operations. One part IS real:
+  every run provisions (or reuses) an actual private GitHub repo via `gh repo create`
+  under the authenticated account — this is a genuine, non-reversible side effect on
+  GitHub, not simulated, and happens regardless of --mock. Never report the scoring or
+  merge output as a real verification result; state plainly that those parts are
+  simulated. See "Implementation Status" below for exactly what is real vs. simulated.
 ---
 
 # Skill: Blind Gauntlet & Law-Governed Refactor Pipeline
@@ -25,11 +28,11 @@ This is currently a **mock-mode simulation**, not a working verification pipelin
 
 - **Agent scoring is simulated.** The 50 personas are scored with randomized values (`random.randint`), not real model calls. There is no model backend. Running an agent phase (`green`, `gauntlet`, `merge`, `all`) **without** `--mock` exits with code 5 and a "not implemented" message.
 - **The VM Conduit is bypassed in mock mode.** Layers Z/Y/X shell out to `eslint`/`tsc`/`vitest`, but in `--mock` their result is forced GREEN regardless of exit code. Layers B and 2 are largely hardcoded GREEN. Treat conduit output as a UI demo, not a real gate.
-- **The Queen's Chamber git steps are not executed.** The `git checkout`/`git merge`/`git merge --abort`/`git push` lines are `print()` statements only. Nothing is branched, merged, rolled back, or pushed.
+- **The Queen's Chamber merge/push steps are not executed.** The `git checkout`/`git merge`/`git merge --abort`/`git push` lines are `print()` statements only. Nothing is branched, merged, rolled back, or pushed.
 
-What *is* real: the path-sandboxing guard, the Contex Wall log scrubber (regex secret redaction), the asyncio concurrency/throttle plumbing, and resource/persona loading.
+What *is* real: the path-sandboxing guard, the Contex Wall log scrubber (regex secret redaction), the asyncio concurrency/throttle plumbing, resource/persona loading, and **run repository provisioning**. `--phase red` (or `all`) calls `gh repo create <name> --private` and creates an actual private repo under the authenticated GitHub account (named `blind-gauntlet-run-<timestamp>-<target-file-slug>`); later phases for the same target file look it up from `.blind_gauntlet/runs.json` (per-workspace, gitignored) and reuse it rather than creating a duplicate. This runs unconditionally — it is not gated by `--mock`, and it is not currently wired to receive any pushed content (the merge/push step above still doesn't execute).
 
-To make this a real pipeline, the work remaining is: wire a model backend into `PersonaEngine.run_persona_eval`'s live branch, stop forcing GREEN in `run_vm_conduit`, and replace the printed git lines with real `subprocess` git calls.
+To make this a real pipeline, the work remaining is: wire a model backend into `PersonaEngine.run_persona_eval`'s live branch, stop forcing GREEN in `run_vm_conduit`, and replace the printed git checkout/merge/push lines with real `subprocess` git calls targeting the run repo that's already being provisioned.
 
 ---
 

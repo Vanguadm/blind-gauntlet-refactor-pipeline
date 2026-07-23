@@ -7,6 +7,9 @@ __pycache__/
 # Pytest metadata
 .pytest_cache/
 
+# Per-workspace run state (records the private repo provisioned for each run)
+.blind_gauntlet/
+
 # IDE files
 .vscode/
 .idea/

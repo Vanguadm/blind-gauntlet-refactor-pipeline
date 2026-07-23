@@ -196,6 +196,82 @@ class PersonaEngine:
                 )
 
 
+# --- GITHUB RUN REPOSITORY PROVISIONING ---
+# Real (non-mocked) side effect: every pipeline run gets its own private GitHub
+# repo via `gh repo create`, independent of --mock (which only governs simulated
+# persona scoring). `red` and `all` start a run and provision a fresh repo;
+# yellow/green/gauntlet/merge continue an existing run and must reuse the repo
+# it created, recorded in a per-workspace state file keyed by target file.
+
+def _slugify_target_file(target_file: str) -> str:
+    """Turns a target file path into a GitHub-repo-name-safe slug."""
+    base = os.path.splitext(os.path.basename(target_file))[0]
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", base).strip("-").lower()
+    return slug or "target"
+
+
+def _run_state_path(workspace_dir: str) -> str:
+    return os.path.join(workspace_dir, ".blind_gauntlet", "runs.json")
+
+
+def _load_run_state(workspace_dir: str) -> Dict[str, Any]:
+    path = _run_state_path(workspace_dir)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_run_state(workspace_dir: str, state: Dict[str, Any]) -> None:
+    path = _run_state_path(workspace_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def start_new_run_repo(target_file: str, workspace_dir: str) -> Dict[str, str]:
+    """Creates a new private GitHub repo for this run via `gh repo create` and
+    records it in the run-state file so later phases reuse it."""
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    slug = _slugify_target_file(target_file)
+    repo_name = f"blind-gauntlet-run-{timestamp}-{slug}"
+
+    print(f"\n{C_BOLD}{C_BLUE}Provisioning run repository...{C_RESET}")
+    code, output = execute_subprocess_safely(
+        ["gh", "repo", "create", repo_name, "--private",
+         "--description", f"Blind Gauntlet run for {os.path.basename(target_file)} ({timestamp})"],
+        cwd=workspace_dir,
+        timeout=30,
+    )
+
+    if code != 0:
+        print(f"{C_RED}[Repo Provisioning Failed]{C_RESET} {output.strip()}")
+        raise RuntimeError(f"gh repo create failed (exit {code}): {output.strip()}")
+
+    lines = [ln.strip() for ln in output.strip().splitlines() if ln.strip()]
+    repo_url = lines[-1] if lines else f"https://github.com/{repo_name}"
+    print(f"  {C_GREEN}Created{C_RESET} {repo_url}")
+
+    state = _load_run_state(workspace_dir)
+    state[target_file] = {"repo_name": repo_name, "repo_url": repo_url, "created_at": timestamp}
+    _save_run_state(workspace_dir, state)
+    return state[target_file]
+
+
+def get_active_run_repo(target_file: str, workspace_dir: str) -> Dict[str, str]:
+    """Looks up the run repo an earlier `--phase red`/`all` call created for this file."""
+    entry = _load_run_state(workspace_dir).get(target_file)
+    if not entry:
+        raise RuntimeError(
+            f"No active run found for {target_file}. Run --phase red (or all) first "
+            "to provision a run repository."
+        )
+    return entry
+
+
 # --- PIPELINE STATE COORDINATOR ---
 
 class RefactorPipeline:
@@ -383,7 +459,18 @@ async def main_async():
     except PermissionError as pe:
         print(f"{C_RED}[Aborted]{C_RESET} Security path violation: {str(pe)}")
         sys.exit(3)
-        
+
+    # Provision (or reuse) this run's private GitHub repo. Real, not mocked.
+    try:
+        if args.phase in ("red", "all"):
+            run_repo = start_new_run_repo(pipeline.target_file, cwd)
+        else:
+            run_repo = get_active_run_repo(pipeline.target_file, cwd)
+        print(f"  Run repo    : {run_repo['repo_url']}")
+    except RuntimeError as repo_err:
+        print(f"{C_RED}[Aborted]{C_RESET} {str(repo_err)}")
+        sys.exit(6)
+
     # Read file content safely
     file_content = ""
     if os.path.exists(pipeline.target_file):
@@ -443,7 +530,8 @@ async def main_async():
                 success = False
             else:
                 print(f"  {C_GREEN}Merge validation successful!{C_RESET}")
-                print("  Sealing repository commit state: `git push origin-polished main` ...")
+                print(f"  Sealing repository commit state: `git push {run_repo['repo_url']} main` "
+                      f"(simulated — not executed) ...")
                 success = True
                 
         if not success:

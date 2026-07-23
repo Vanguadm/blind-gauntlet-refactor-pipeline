@@ -1,10 +1,16 @@
 import os
 import asyncio
+from unittest.mock import patch
+
 import pytest
 from scripts.run_pipeline import (
     validate_and_sanitize_path,
     contex_wall_log_scrubber,
-    RefactorPipeline
+    RefactorPipeline,
+    _slugify_target_file,
+    _run_state_path,
+    start_new_run_repo,
+    get_active_run_repo,
 )
 
 # --- TASK FORCE 3: PATH SANITIZATION TESTS ---
@@ -91,6 +97,49 @@ def test_gauntlet_average_score():
     finally:
         if os.path.exists(dummy_file):
             os.remove(dummy_file)
+
+
+# --- RUN REPOSITORY PROVISIONING TESTS ---
+# `gh repo create` is always mocked here: these must never make a real network call.
+
+def test_slugify_target_file_strips_unsafe_chars():
+    assert _slugify_target_file("scripts/run_pipeline.py") == "run-pipeline"
+    assert _slugify_target_file("Some Weird File!!.ts") == "some-weird-file"
+
+
+def test_get_active_run_repo_raises_when_no_run_started(tmp_path):
+    with pytest.raises(RuntimeError, match="No active run found"):
+        get_active_run_repo(str(tmp_path / "target.ts"), str(tmp_path))
+
+
+def test_start_new_run_repo_persists_state_for_reuse(tmp_path):
+    target_file = str(tmp_path / "target.ts")
+    with patch(
+        "scripts.run_pipeline.execute_subprocess_safely",
+        return_value=(0, "https://github.com/Vanguadm/blind-gauntlet-run-fake\n"),
+    ) as mock_exec:
+        created = start_new_run_repo(target_file, str(tmp_path))
+
+    assert created["repo_url"] == "https://github.com/Vanguadm/blind-gauntlet-run-fake"
+    assert mock_exec.call_args.args[0][:3] == ["gh", "repo", "create"]
+    assert os.path.exists(_run_state_path(str(tmp_path)))
+
+    # A later phase for the same file must reuse the same repo, not create a new one.
+    reused = get_active_run_repo(target_file, str(tmp_path))
+    assert reused == created
+
+
+def test_start_new_run_repo_raises_on_gh_failure(tmp_path):
+    target_file = str(tmp_path / "target.ts")
+    with patch(
+        "scripts.run_pipeline.execute_subprocess_safely",
+        return_value=(1, "error: name already exists on this account"),
+    ):
+        with pytest.raises(RuntimeError, match="gh repo create failed"):
+            start_new_run_repo(target_file, str(tmp_path))
+
+    # A failed provisioning attempt must not leave a stale/partial state file.
+    assert not os.path.exists(_run_state_path(str(tmp_path)))
 
 
 def test_queens_chamber_audit():
