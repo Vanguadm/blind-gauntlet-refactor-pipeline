@@ -1,5 +1,6 @@
 import os
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +12,11 @@ from scripts.run_pipeline import (
     _run_state_path,
     start_new_run_repo,
     get_active_run_repo,
+    parse_env_file,
+    resolve_gh_token,
+    build_git_env,
+    register_secret,
+    execute_subprocess_safely,
 )
 
 # --- TASK FORCE 3: PATH SANITIZATION TESTS ---
@@ -18,8 +24,10 @@ from scripts.run_pipeline import (
 def test_directory_traversal_blocked():
     """Asserts that directory traversal outside the active workspace is blocked."""
     workspace = os.path.abspath("C:\\Users\\james\\projects")
-    untrusted_input = "../../../Windows/System32/cmd.exe"
-    
+    # Enough parent hops to escape any realistic CWD depth — the old 3-hop input
+    # silently stayed inside the workspace when pytest ran from a deep directory.
+    untrusted_input = ("..\\" * 12) + "Windows\\System32\\cmd.exe"
+
     # Updated to match the actual exception message raised by the script
     with pytest.raises(PermissionError, match="Directory Traversal Attempt Blocked"):
         validate_and_sanitize_path(untrusted_input, workspace)
@@ -140,6 +148,98 @@ def test_start_new_run_repo_raises_on_gh_failure(tmp_path):
 
     # A failed provisioning attempt must not leave a stale/partial state file.
     assert not os.path.exists(_run_state_path(str(tmp_path)))
+
+
+# --- CREDENTIAL RESOLUTION & ENV INJECTION TESTS ---
+# GH_TOKEN plumbing: .env parsing, precedence, subprocess env forwarding.
+# No real tokens, no network — everything here is synthetic.
+
+def test_parse_env_file_handles_comments_blanks_quotes_and_export(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# a comment\n"
+        "\n"
+        'export GH_TOKEN="abc"\n'
+        "FOO='bar'\n"
+        "BAZ=raw value\n"
+        "NOEQUALS\n"
+    )
+    values = parse_env_file(str(env_file))
+    assert values == {"GH_TOKEN": "abc", "FOO": "bar", "BAZ": "raw value"}
+
+
+def test_parse_env_file_missing_file_returns_empty_dict(tmp_path):
+    assert parse_env_file(str(tmp_path / "nope.env")) == {}
+
+
+def test_resolve_gh_token_env_file_wins_over_ambient(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("GH_TOKEN=file_tok\n")
+    monkeypatch.setattr("scripts.run_pipeline._SKILL_ROOT", str(tmp_path))
+    monkeypatch.setenv("GH_TOKEN", "ambient_tok")
+    assert resolve_gh_token() == ("file_tok", "skill .env")
+
+
+def test_resolve_gh_token_falls_back_to_ambient(tmp_path, monkeypatch):
+    monkeypatch.setattr("scripts.run_pipeline._SKILL_ROOT", str(tmp_path))
+    monkeypatch.setenv("GH_TOKEN", "ambient_tok")
+    assert resolve_gh_token() == ("ambient_tok", "ambient GH_TOKEN")
+
+
+def test_resolve_gh_token_none_when_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr("scripts.run_pipeline._SKILL_ROOT", str(tmp_path))
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    assert resolve_gh_token() == (None, "gh keyring")
+
+
+def test_build_git_env_injects_token_and_disables_prompts(monkeypatch):
+    monkeypatch.setenv("SOME_MARKER", "kept")
+    env = build_git_env("t0k")
+    assert env["GH_TOKEN"] == "t0k"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GH_PROMPT_DISABLED"] == "1"
+    assert env["SOME_MARKER"] == "kept"
+
+
+def test_build_git_env_without_token_omits_gh_token(monkeypatch):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    env = build_git_env(None)
+    assert "GH_TOKEN" not in env
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_contex_wall_redacts_registered_secret_literal(monkeypatch):
+    monkeypatch.setattr("scripts.run_pipeline._REGISTERED_SECRETS", [])
+    # Short odd-shaped literal no regex would ever match — proves literal scrubbing.
+    register_secret("zz9!oddball")
+    clean = contex_wall_log_scrubber("remote: auth as zz9!oddball rejected")
+    assert "zz9!oddball" not in clean
+    assert "[REDACTED_REGISTERED_SECRET_BY_CONTEX_WALL]" in clean
+
+
+def test_execute_subprocess_safely_forwards_env_to_subprocess_run():
+    fake_proc = SimpleNamespace(returncode=0, stdout="ok", stderr="")
+    with patch("scripts.run_pipeline.subprocess.run", return_value=fake_proc) as mock_run:
+        code, out = execute_subprocess_safely(
+            ["git", "status"], cwd=".", env={"GH_TOKEN": "x", "PATH": os.environ.get("PATH", "")}
+        )
+    assert code == 0
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["env"] == {"GH_TOKEN": "x", "PATH": os.environ.get("PATH", "")}
+    assert kwargs["shell"] is False
+
+
+def test_start_new_run_repo_injects_env_and_keeps_token_out_of_argv(tmp_path, monkeypatch):
+    fake_token = "github_" + "pat_" + ("F" * 70)
+    (tmp_path / ".env").write_text(f"GH_TOKEN={fake_token}\n")
+    monkeypatch.setattr("scripts.run_pipeline._SKILL_ROOT", str(tmp_path))
+    target_file = str(tmp_path / "target.ts")
+    with patch(
+        "scripts.run_pipeline.execute_subprocess_safely",
+        return_value=(0, "https://github.com/Vanguadm/blind-gauntlet-run-fake\n"),
+    ) as mock_exec:
+        start_new_run_repo(target_file, str(tmp_path))
+    assert mock_exec.call_args.kwargs["env"]["GH_TOKEN"] == fake_token
+    assert all(fake_token not in arg for arg in mock_exec.call_args.args[0])
 
 
 def test_queens_chamber_audit():

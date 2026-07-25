@@ -15,7 +15,7 @@ import asyncio
 import subprocess
 import random
 import time
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 
 # Skill root resolved relative to this file (scripts/ -> skill root), so resource
 # loading does not depend on the process working directory.
@@ -61,12 +61,28 @@ def validate_and_sanitize_path(file_path: str, cwd: str) -> str:
     return os.path.join(sanitized_dir, sanitized_basename)
 
 
+# Literal secrets registered at runtime (e.g. the resolved GH_TOKEN). The regex
+# patterns below catch well-known token shapes; this catches the exact values we
+# know we hold, regardless of shape.
+_REGISTERED_SECRETS: List[str] = []
+
+
+def register_secret(value: str) -> None:
+    """Adds a literal secret to the Contex Wall so it can never appear in scrubbed output."""
+    if value and value not in _REGISTERED_SECRETS:
+        _REGISTERED_SECRETS.append(value)
+
+
 def contex_wall_log_scrubber(raw_text: str) -> str:
     """
     Task Force 2: Secret & Credential Leakage Scrubbing.
     Intercepts logs and redacts Postgres connection links, Stripe keys, Bearer tokens, etc.
     """
     scrubbed = raw_text
+
+    # Redact literal secrets registered at runtime, before any pattern matching.
+    for secret in _REGISTERED_SECRETS:
+        scrubbed = scrubbed.replace(secret, "[REDACTED_REGISTERED_SECRET_BY_CONTEX_WALL]")
     
     # Redact Stripe Live/Test secrets
     scrubbed = re.sub(r"sk_(live|test)_[a-zA-Z0-9]{24,}", "[REDACTED_STRIPE_KEY_BY_CONTEX_WALL]", scrubbed)
@@ -102,12 +118,73 @@ def contex_wall_log_scrubber(raw_text: str) -> str:
     return scrubbed
 
 
+# --- CREDENTIAL RESOLUTION ---
+# GH_TOKEN reaches gh/git subprocesses ONLY via their environment — never argv,
+# never an embedded-credential URL. Precedence: skill-root .env > ambient env >
+# nothing (gh's own keyring login then authenticates gh commands and the
+# credential-helper push path).
+
+def parse_env_file(path: str) -> Dict[str, str]:
+    """Minimal stdlib .env parser: KEY=VALUE lines, '#' comments, optional
+    'export ' prefix, matching single/double quotes stripped. No interpolation."""
+    values: Dict[str, str] = {}
+    if not os.path.exists(path):
+        return values
+    try:
+        with open(path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                if key:
+                    values[key] = value
+    except Exception:
+        return {}
+    return values
+
+
+def resolve_gh_token() -> Tuple[Optional[str], str]:
+    """Resolves the GH_TOKEN and names its source for operator-facing logs.
+    Reads ONLY the skill repo's own .env (never the target workspace's), so
+    running the pipeline inside another project can't silently pick up that
+    project's unrelated credentials."""
+    file_token = parse_env_file(os.path.join(_SKILL_ROOT, ".env")).get("GH_TOKEN", "").strip()
+    if file_token:
+        return file_token, "skill .env"
+    ambient = os.environ.get("GH_TOKEN", "").strip()
+    if ambient:
+        return ambient, "ambient GH_TOKEN"
+    return None, "gh keyring"
+
+
+def build_git_env(token: Optional[str]) -> Dict[str, str]:
+    """Environment for gh/git subprocesses: injects GH_TOKEN when resolved and
+    disables every interactive prompt so a broken credential fails fast instead
+    of hanging a background run."""
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    return env
+
+
 # --- VM CONDUIT PROCESS EXECUTION ---
 
-def execute_subprocess_safely(command_args: List[str], cwd: str, timeout: int = 30) -> Tuple[int, str]:
+def execute_subprocess_safely(command_args: List[str], cwd: str, timeout: int = 30,
+                              env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
     """
     Task Force 1: OS Command Injection Prevention.
     Runs processes with shell=False, strict arguments, and timeout limits.
+    `env` replaces the child's environment when given (None inherits the parent's).
     """
     try:
         # shell=False is enforced to prevent shell injections
@@ -119,7 +196,8 @@ def execute_subprocess_safely(command_args: List[str], cwd: str, timeout: int = 
             shell=False,
             timeout=timeout,
             text=True,
-            errors="replace"
+            errors="replace",
+            env=env
         )
         
         # Merge stdout/stderr and feed through the Contex Wall log scrubber
@@ -232,12 +310,15 @@ def _save_run_state(workspace_dir: str, state: Dict[str, Any]) -> None:
         json.dump(state, f, indent=2)
 
 
-def start_new_run_repo(target_file: str, workspace_dir: str) -> Dict[str, str]:
+def start_new_run_repo(target_file: str, workspace_dir: str,
+                       env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Creates a new private GitHub repo for this run via `gh repo create` and
     records it in the run-state file so later phases reuse it."""
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     slug = _slugify_target_file(target_file)
     repo_name = f"blind-gauntlet-run-{timestamp}-{slug}"
+    if env is None:
+        env = build_git_env(resolve_gh_token()[0])
 
     print(f"\n{C_BOLD}{C_BLUE}Provisioning run repository...{C_RESET}")
     code, output = execute_subprocess_safely(
@@ -245,6 +326,7 @@ def start_new_run_repo(target_file: str, workspace_dir: str) -> Dict[str, str]:
          "--description", f"Blind Gauntlet run for {os.path.basename(target_file)} ({timestamp})"],
         cwd=workspace_dir,
         timeout=30,
+        env=env,
     )
 
     if code != 0:
