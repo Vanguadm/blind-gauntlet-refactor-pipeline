@@ -15,3 +15,6 @@ __pycache__/
 .idea/
 *.swp
 *.swo
+
+# Secrets (GH_TOKEN for gh/git subprocesses — see .env.example)
+.env
