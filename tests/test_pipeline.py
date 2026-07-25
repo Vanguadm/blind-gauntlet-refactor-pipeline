@@ -7,6 +7,7 @@ import pytest
 from scripts.run_pipeline import (
     validate_and_sanitize_path,
     contex_wall_log_scrubber,
+    PersonaEngine,
     RefactorPipeline,
     _slugify_target_file,
     _run_state_path,
@@ -429,3 +430,29 @@ def test_queens_chamber_audit():
     finally:
         if os.path.exists(dummy_file):
             os.remove(dummy_file)
+
+
+# --- MOCK SCORER "any" WORD-BOUNDARY TESTS ---
+
+def _mock_eval_score(content):
+    """One mock persona eval with the RNG pinned: base score 10, and the penalty
+    coin-flip always lands on "apply" — so the returned score alone reveals
+    whether the 'any' code-smell check matched the content."""
+    engine = PersonaEngine()
+    persona = {"id": "v_1", "name": "Verifier 1", "role": "QA Engine"}
+    with patch("scripts.run_pipeline.random.randint", return_value=10), \
+         patch("scripts.run_pipeline.random.random", return_value=0.9), \
+         patch("scripts.run_pipeline.random.uniform", return_value=0.0):
+        result = asyncio.run(engine.run_persona_eval(persona, content, is_mock=True))
+    return result["score"]
+
+
+def test_mock_scorer_penalizes_real_any_type():
+    """A genuine TypeScript `any` reference still triggers the -2 typing penalty."""
+    assert _mock_eval_score("const x: any = load();") == 8
+
+
+def test_mock_scorer_ignores_any_inside_words():
+    """'many'/'company' must NOT trigger the penalty — the substring match made
+    mock GREEN statistically unpassable (mean 8.5 -> ~7.5) for ordinary prose."""
+    assert _mock_eval_score("Many components; the company ships many banners.") == 10
