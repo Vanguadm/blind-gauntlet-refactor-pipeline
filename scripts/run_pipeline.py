@@ -660,6 +660,7 @@ async def main_async():
     parser.add_argument("--file", required=True, help="Target file path under test")
     parser.add_argument("--mock", action="store_true", default=False, help="Enable simulated mock personas to protect API quota")
     parser.add_argument("--force-fail", action="store_true", default=False, help="Simulate a merge validation failure to test rollback")
+    parser.add_argument("--no-git", action="store_true", default=False, help="Skip ALL real gh/git side effects (repo provisioning, worktree, merge, push); print the commands that would run instead")
     
     args = parser.parse_args()
     
@@ -670,6 +671,14 @@ async def main_async():
     print(f"  Target File : {args.file}")
     print(f"  Mock Mode   : {args.mock}")
     print(f"  Cwd         : {cwd}")
+
+    # Resolve GitHub credentials once; register the literal so the Contex Wall
+    # can never leak it. Only the SOURCE is ever printed.
+    token, token_source = resolve_gh_token()
+    if token:
+        register_secret(token)
+    git_env = build_git_env(token)
+    print(f"  Auth        : {token_source}")
 
     # Phases that convene the persona engine require a model backend, which is not
     # implemented. Refuse early (and clearly) instead of crashing mid-run.
@@ -686,12 +695,28 @@ async def main_async():
         print(f"{C_RED}[Aborted]{C_RESET} Security path violation: {str(pe)}")
         sys.exit(3)
 
-    # Provision (or reuse) this run's private GitHub repo. Real, not mocked.
+    # Provision (or reuse) this run's private GitHub repo. Real unless --no-git.
     try:
         if args.phase in ("red", "all"):
-            run_repo = start_new_run_repo(pipeline.target_file, cwd)
+            if args.no_git:
+                timestamp = time.strftime("%Y%m%d-%H%M%S")
+                repo_name = f"blind-gauntlet-run-{timestamp}-{_slugify_target_file(pipeline.target_file)}"
+                print(f"\n{C_BOLD}{C_BLUE}Provisioning run repository...{C_RESET}")
+                print(f"  [dry-run --no-git] gh repo create {repo_name} --private")
+                run_repo = {"repo_name": repo_name, "repo_url": "(no-git dry run)",
+                            "created_at": timestamp, "no_git": True}
+                state = _load_run_state(cwd)
+                state[pipeline.target_file] = run_repo
+                _save_run_state(cwd, state)
+            else:
+                run_repo = start_new_run_repo(pipeline.target_file, cwd, env=git_env)
         else:
             run_repo = get_active_run_repo(pipeline.target_file, cwd)
+            if run_repo.get("no_git") and not args.no_git:
+                raise RuntimeError(
+                    "this run was started with --no-git; start a fresh run with "
+                    "--phase red (without --no-git) to use real git operations."
+                )
         print(f"  Run repo    : {run_repo['repo_url']}")
     except RuntimeError as repo_err:
         print(f"{C_RED}[Aborted]{C_RESET} {str(repo_err)}")
@@ -713,7 +738,18 @@ async def main_async():
         
     elif args.phase == "yellow":
         print(f"\n{C_BOLD}Phase 2: YELLOW minimum implementation.{C_RESET}")
-        print("  Isolated git worktree checked out. Filtering output streams via Contex Wall.")
+        if args.no_git:
+            print("  [dry-run --no-git] git worktree add -b gauntlet/<run-slug> "
+                  ".blind_gauntlet/worktrees/<run-slug>")
+        else:
+            try:
+                run_repo = ensure_run_worktree(pipeline.target_file, cwd, run_repo, env=git_env)
+            except RuntimeError as wt_err:
+                print(f"{C_RED}[Aborted]{C_RESET} {str(wt_err)}")
+                sys.exit(7)
+            print(f"  Isolated worktree ready: {run_repo['worktree_path']}")
+            print(f"  Branch: {run_repo['branch']} — author the minimal implementation there and commit.")
+        print("  Filtering output streams via Contex Wall.")
         
     elif args.phase == "green" or args.phase == "all":
         # 1. Run VM Conduit checks (Z, Y, X, S, B, 2)
@@ -733,35 +769,111 @@ async def main_async():
         print(f"\n{C_GREEN}[Success]{C_RESET} Code approved by Gauntlet! Moving to Queen's Chamber merge gate.")
         
     if args.phase == "merge" or args.phase == "all":
+        # Real transactional merge inside the run worktree (dry-printed under
+        # --no-git). Per attempt: open merge (uncommitted) -> Closers audit the
+        # merged tree -> veto aborts for real, approval seals and pushes.
+        base_sha = ""
+        txn_branch = ""
+        worktree_path = ""
+        if not args.no_git:
+            if args.phase == "all":
+                try:
+                    run_repo = ensure_run_worktree(pipeline.target_file, cwd, run_repo, env=git_env)
+                except RuntimeError as wt_err:
+                    print(f"{C_RED}[Aborted]{C_RESET} {str(wt_err)}")
+                    sys.exit(7)
+            worktree_path = run_repo.get("worktree_path", "")
+            if not worktree_path or not os.path.isdir(worktree_path):
+                print(f"\n{C_RED}[Merge Blocked]{C_RESET} No isolated worktree recorded for this "
+                      "run — run --phase yellow first.")
+                sys.exit(7)
+            base_code, base_out = execute_subprocess_safely(
+                ["git", "rev-parse", "HEAD"], cwd=run_repo["repo_toplevel"], timeout=15, env=git_env)
+            if base_code != 0:
+                print(f"\n{C_RED}[Merge Blocked]{C_RESET} Could not resolve workspace HEAD: {base_out.strip()}")
+                sys.exit(7)
+            base_sha = base_out.strip().splitlines()[0].strip()
+            txn_branch = f"{run_repo['branch']}-txn"
+
         # Transactional Merge retry loop (Max 3)
         retry_count = 0
         success = False
-        
+
         while retry_count < 3 and not success:
             retry_count += 1
             print(f"\n{C_BOLD}Queen's Chamber Merge Transaction - Attempt {retry_count} / 3{C_RESET}")
-            
-            # Run final 10 Closers
+
+            if args.no_git:
+                closer_score, _ = await pipeline.execute_queens_chamber_audit(file_content)
+                print("  [dry-run --no-git] git checkout -B gauntlet/<run-slug>-txn <base-sha>")
+                print("  [dry-run --no-git] git merge --no-commit --no-ff gauntlet/<run-slug>")
+                if args.force_fail or closer_score < 8.5:
+                    print(f"  {C_RED}[Merge Error]{C_RESET} Closer veto — [dry-run --no-git] git merge --abort")
+                else:
+                    print(f"  {C_GREEN}Merge validation successful!{C_RESET}")
+                    print(f"  [dry-run --no-git] git push {run_repo['repo_url']} HEAD:refs/heads/main")
+                    success = True
+                continue
+
+            # 1. Open the merge transaction (merge stays uncommitted for the audit).
+            merged, merge_log = begin_merge_transaction(
+                worktree_path, txn_branch, base_sha, run_repo["branch"], env=git_env)
+            if not merged:
+                print(f"  {C_RED}[Merge Error]{C_RESET} Merge conflict — transaction rolled back "
+                      f"(real `git merge --abort`). Details:\n{merge_log.strip()}")
+                continue
+            print(f"  Merge transaction open on {txn_branch} (uncommitted).")
+
+            # 2. The 10 Closers audit the actual merged-but-unsealed tree.
             closer_score, _ = await pipeline.execute_queens_chamber_audit(file_content)
-            
-            # Simulate or execute git commands
-            print("  Staging git transaction branch: `git checkout -b temp-merge-ref` ...")
-            print("  Merging changes from isolated worktree: `git merge master` ...")
-            
-            # Handle simulated force-fail trigger
+
             if args.force_fail or closer_score < 8.5:
-                print(f"  {C_RED}[Merge Error]{C_RESET} Compilation conflict or Closer veto detected!")
-                print(f"  Executing transactional rollback: `git merge --abort` ...")
-                print("  Rollback complete. Purging workspace lock files. Injecting feedback loop.")
-                success = False
+                print(f"  {C_RED}[Merge Error]{C_RESET} Closer veto (index {closer_score:.2f}) — "
+                      "executing real rollback: git merge --abort")
+                abort_merge_transaction(worktree_path, base_sha, env=git_env)
+                continue
+
+            # 3. Seal and push to the run repo.
+            sealed_sha = seal_merge_transaction(
+                worktree_path,
+                f"seal: blind-gauntlet run {run_repo.get('run_slug', '')} "
+                f"(closer index {closer_score:.2f})",
+                env=git_env)
+            print(f"  {C_GREEN}Merge sealed{C_RESET} at {sealed_sha[:12]}")
+            push_code, push_out = push_sealed_result(worktree_path, run_repo["repo_url"], env=git_env)
+            if push_code != 0:
+                print(f"\n{C_RED}[Push Failed]{C_RESET} (exit {push_code}) {push_out.strip()}")
+                print(f"  Worktree left intact for inspection: {worktree_path}")
+                sys.exit(8)
+            print(f"  {C_GREEN}Pushed{C_RESET} sealed state to {run_repo['repo_url']} (main)")
+
+            run_repo.update({
+                "sealed_sha": sealed_sha,
+                "sealed_at": time.strftime("%Y%m%d-%H%M%S"),
+                "pushed_to": f"{run_repo['repo_url']} (main)",
+            })
+            state = _load_run_state(cwd)
+            state[pipeline.target_file] = run_repo
+            _save_run_state(cwd, state)
+
+            # 4. Cleanup on success only: drop the worktree + txn branch, keep the
+            # gauntlet branch for provenance. Failures leave everything in place.
+            rm_code, rm_out = execute_subprocess_safely(
+                ["git", "worktree", "remove", worktree_path],
+                cwd=run_repo["repo_toplevel"], timeout=60, env=git_env)
+            if rm_code != 0:
+                print(f"  {C_YELLOW}[Cleanup Warning]{C_RESET} Could not remove worktree "
+                      f"(left in place): {rm_out.strip()}")
             else:
-                print(f"  {C_GREEN}Merge validation successful!{C_RESET}")
-                print(f"  Sealing repository commit state: `git push {run_repo['repo_url']} main` "
-                      f"(simulated — not executed) ...")
-                success = True
-                
+                execute_subprocess_safely(
+                    ["git", "branch", "-D", txn_branch],
+                    cwd=run_repo["repo_toplevel"], timeout=30, env=git_env)
+            success = True
+
         if not success:
             print(f"\n{C_RED}[Merge Blocked]{C_RESET} All 3 retry attempts failed inside the Queen's Chamber.")
+            if worktree_path:
+                print(f"  Worktree left intact for inspection: {worktree_path}")
             sys.exit(4)
         else:
             print(f"\n{C_GREEN}=== Refactor Pipeline Cycle Completed Successfully! ==={C_RESET}")
