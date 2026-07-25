@@ -17,6 +17,13 @@ from scripts.run_pipeline import (
     build_git_env,
     register_secret,
     execute_subprocess_safely,
+    detect_git_toplevel,
+    ensure_run_worktree,
+    begin_merge_transaction,
+    abort_merge_transaction,
+    seal_merge_transaction,
+    push_sealed_result,
+    _load_run_state,
 )
 
 # --- TASK FORCE 3: PATH SANITIZATION TESTS ---
@@ -240,6 +247,167 @@ def test_start_new_run_repo_injects_env_and_keeps_token_out_of_argv(tmp_path, mo
         start_new_run_repo(target_file, str(tmp_path))
     assert mock_exec.call_args.kwargs["env"]["GH_TOKEN"] == fake_token
     assert all(fake_token not in arg for arg in mock_exec.call_args.args[0])
+
+
+# --- REAL WORKTREE ISOLATION & MERGE TRANSACTION TESTS ---
+# All git commands are mocked (command-sequence assertions only) — these must
+# never touch a real repository or the network.
+
+def _recording_exec(rules):
+    """Returns (fake_exec, calls). rules: list of (argv_prefix_tuple, (code, out)).
+    First matching prefix wins; unmatched commands return (0, "")."""
+    calls = []
+
+    def fake_exec(command_args, cwd, timeout=30, env=None):
+        calls.append({"args": list(command_args), "cwd": cwd, "env": env})
+        for prefix, result in rules:
+            if command_args[: len(prefix)] == list(prefix):
+                return result
+        return (0, "")
+
+    return fake_exec, calls
+
+
+def test_detect_git_toplevel_raises_outside_repo():
+    fake_exec, _ = _recording_exec([
+        (("git", "rev-parse", "--show-toplevel"), (128, "fatal: not a git repository")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        with pytest.raises(RuntimeError, match="not inside a git repository"):
+            detect_git_toplevel(".")
+
+
+def test_ensure_run_worktree_creates_branch_and_worktree_sequence(tmp_path):
+    toplevel = str(tmp_path / "proj")
+    os.makedirs(toplevel)
+    target_file = os.path.join(toplevel, "file.ts")
+    run_entry = {"repo_name": "r", "repo_url": "u", "created_at": "20260725-120000"}
+    fake_exec, calls = _recording_exec([
+        (("git", "rev-parse", "--show-toplevel"), (0, toplevel + "\n")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        updated = ensure_run_worktree(target_file, str(tmp_path), run_entry)
+
+    expected_slug = "20260725-120000-file"
+    expected_path = os.path.join(str(tmp_path), ".blind_gauntlet", "worktrees", expected_slug)
+    commands = [c["args"][:3] for c in calls]
+    assert ["git", "rev-parse", "--show-toplevel"] in commands
+    assert ["git", "worktree", "prune"] in commands
+    add_call = next(c for c in calls if c["args"][:3] == ["git", "worktree", "add"])
+    assert add_call["args"] == ["git", "worktree", "add", "-b", f"gauntlet/{expected_slug}", expected_path]
+    assert add_call["cwd"] == toplevel
+
+    assert updated["run_slug"] == expected_slug
+    assert updated["branch"] == f"gauntlet/{expected_slug}"
+    assert updated["worktree_path"] == expected_path
+    assert updated["repo_toplevel"] == toplevel
+    # Persisted for later phases
+    assert _load_run_state(str(tmp_path))[target_file]["worktree_path"] == expected_path
+
+
+def test_ensure_run_worktree_is_idempotent_when_already_recorded(tmp_path):
+    run_entry = {
+        "repo_name": "r", "repo_url": "u", "created_at": "x",
+        "worktree_path": str(tmp_path), "branch": "gauntlet/x", "repo_toplevel": str(tmp_path),
+        "run_slug": "x",
+    }
+    with patch("scripts.run_pipeline.execute_subprocess_safely") as mock_exec:
+        result = ensure_run_worktree(str(tmp_path / "f.ts"), str(tmp_path), dict(run_entry))
+    assert result["worktree_path"] == str(tmp_path)
+    mock_exec.assert_not_called()
+
+
+def test_ensure_run_worktree_reuses_existing_branch_without_dash_b(tmp_path):
+    toplevel = str(tmp_path / "proj")
+    os.makedirs(toplevel)
+    target_file = os.path.join(toplevel, "file.ts")
+    run_entry = {"repo_name": "r", "repo_url": "u", "created_at": "20260725-120000"}
+    fake_exec, calls = _recording_exec([
+        (("git", "rev-parse", "--show-toplevel"), (0, toplevel + "\n")),
+        (("git", "worktree", "add", "-b"), (128, "fatal: a branch named 'gauntlet/20260725-120000-file' already exists")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        ensure_run_worktree(target_file, str(tmp_path), run_entry)
+
+    add_calls = [c["args"] for c in calls if c["args"][:3] == ["git", "worktree", "add"]]
+    assert len(add_calls) == 2
+    assert add_calls[0][3] == "-b"
+    assert add_calls[1][3] != "-b"  # fallback: reuse the surviving branch
+
+
+def test_runs_json_old_entries_without_worktree_fields_still_load(tmp_path):
+    target_file = str(tmp_path / "target.ts")
+    with patch(
+        "scripts.run_pipeline.execute_subprocess_safely",
+        return_value=(0, "https://github.com/Vanguadm/blind-gauntlet-run-fake\n"),
+    ):
+        start_new_run_repo(target_file, str(tmp_path))
+    entry = get_active_run_repo(target_file, str(tmp_path))
+    assert entry.get("worktree_path") is None  # old schema loads without KeyError
+
+
+def test_merge_transaction_success_sequence(tmp_path):
+    fake_exec, calls = _recording_exec([])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        ok, _ = begin_merge_transaction(str(tmp_path), "txn", "basesha", "gauntlet/x")
+    assert ok is True
+    assert [c["args"] for c in calls] == [
+        ["git", "checkout", "-B", "txn", "basesha"],
+        ["git", "merge", "--no-commit", "--no-ff", "gauntlet/x"],
+    ]
+    assert all(c["cwd"] == str(tmp_path) for c in calls)
+
+
+def test_merge_transaction_conflict_runs_abort(tmp_path):
+    fake_exec, calls = _recording_exec([
+        (("git", "merge", "--no-commit"), (1, "CONFLICT (content): merge conflict in file.ts")),
+        (("git", "rev-parse", "-q", "--verify", "MERGE_HEAD"), (0, "deadbeef")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        ok, log = begin_merge_transaction(str(tmp_path), "txn", "basesha", "gauntlet/x")
+    assert ok is False
+    assert "CONFLICT" in log
+    assert ["git", "merge", "--abort"] in [c["args"] for c in calls]
+
+
+def test_abort_merge_transaction_is_guarded(tmp_path):
+    # No merge in progress -> reset --hard to base instead of merge --abort
+    fake_exec, calls = _recording_exec([
+        (("git", "rev-parse", "-q", "--verify", "MERGE_HEAD"), (1, "")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        abort_merge_transaction(str(tmp_path), "basesha")
+    commands = [c["args"] for c in calls]
+    assert ["git", "reset", "--hard", "basesha"] in commands
+    assert ["git", "merge", "--abort"] not in commands
+
+
+def test_merge_transaction_noop_merge_skips_commit(tmp_path):
+    # "Already up to date" leaves no MERGE_HEAD -> seal must not commit
+    fake_exec, calls = _recording_exec([
+        (("git", "rev-parse", "-q", "--verify", "MERGE_HEAD"), (1, "")),
+        (("git", "rev-parse", "HEAD"), (0, "basesha\n")),
+    ])
+    with patch("scripts.run_pipeline.execute_subprocess_safely", side_effect=fake_exec):
+        sealed = seal_merge_transaction(str(tmp_path), "seal: msg")
+    assert sealed == "basesha"
+    assert ["git", "commit", "-m", "seal: msg"] not in [c["args"] for c in calls]
+
+
+def test_push_sealed_result_uses_gh_credential_helper_and_plain_url(tmp_path):
+    repo_url = "https://github.com/Vanguadm/blind-gauntlet-run-fake"
+    with patch("scripts.run_pipeline.execute_subprocess_safely", return_value=(0, "ok")) as mock_exec:
+        code, _ = push_sealed_result(str(tmp_path), repo_url, env={"GH_TOKEN": "tok"})
+    assert code == 0
+    assert mock_exec.call_args.args[0] == [
+        "git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+        "push", repo_url, "HEAD:refs/heads/main",
+    ]
+    assert mock_exec.call_args.kwargs["timeout"] == 120
+    assert mock_exec.call_args.kwargs["env"] == {"GH_TOKEN": "tok"}
+    # No token material in argv, no userinfo in the URL
+    assert all("tok" not in arg for arg in mock_exec.call_args.args[0])
+    assert "@" not in repo_url
 
 
 def test_queens_chamber_audit():

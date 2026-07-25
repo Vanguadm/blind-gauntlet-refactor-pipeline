@@ -354,6 +354,150 @@ def get_active_run_repo(target_file: str, workspace_dir: str) -> Dict[str, str]:
     return entry
 
 
+# --- PHASE YELLOW: REAL WORKTREE ISOLATION ---
+# The "isolated git worktree" is no longer a printed fiction: Phase YELLOW cuts a
+# real worktree on a dedicated gauntlet/<run-slug> branch from the workspace
+# repo's current HEAD. The user's checked-out branch and dirty tree are never
+# touched; the minimal implementation is authored and committed INSIDE the
+# worktree, and the merge phase later consumes that branch.
+
+def detect_git_toplevel(start_dir: str, env: Optional[Dict[str, str]] = None) -> str:
+    """Resolves the git repository root that owns start_dir."""
+    code, output = execute_subprocess_safely(
+        ["git", "rev-parse", "--show-toplevel"], cwd=start_dir, timeout=15, env=env
+    )
+    if code != 0:
+        raise RuntimeError(
+            "Target file's directory is not inside a git repository — Phase YELLOW "
+            f"needs a workspace repo to branch from. Git said: {output.strip()}"
+        )
+    return output.strip().splitlines()[0].strip()
+
+
+def ensure_run_worktree(target_file: str, workspace_dir: str, run_entry: Dict[str, Any],
+                        env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Creates (or reuses) this run's isolated worktree and records it in the
+    run-state file. Idempotent: a recorded, still-existing worktree is returned
+    untouched so re-running a phase never double-provisions."""
+    existing = run_entry.get("worktree_path")
+    if existing and os.path.isdir(existing):
+        return run_entry
+
+    run_slug = f"{run_entry['created_at']}-{_slugify_target_file(target_file)}"
+    branch = f"gauntlet/{run_slug}"
+    toplevel = detect_git_toplevel(os.path.dirname(os.path.abspath(target_file)), env=env)
+    worktree_path = os.path.join(workspace_dir, ".blind_gauntlet", "worktrees", run_slug)
+    os.makedirs(os.path.dirname(worktree_path), exist_ok=True)
+
+    # Clear stale registrations left behind by manually deleted worktree dirs.
+    execute_subprocess_safely(["git", "worktree", "prune"], cwd=toplevel, timeout=30, env=env)
+
+    code, output = execute_subprocess_safely(
+        ["git", "worktree", "add", "-b", branch, worktree_path], cwd=toplevel, timeout=120, env=env
+    )
+    if code != 0 and "already exists" in output:
+        # The branch survived a previous crashed run — reuse it instead of -b.
+        code, output = execute_subprocess_safely(
+            ["git", "worktree", "add", worktree_path, branch], cwd=toplevel, timeout=120, env=env
+        )
+    if code != 0:
+        raise RuntimeError(f"git worktree add failed (exit {code}): {output.strip()}")
+
+    ignore_code, _ = execute_subprocess_safely(
+        ["git", "check-ignore", ".blind_gauntlet"], cwd=toplevel, timeout=15, env=env
+    )
+    if ignore_code != 0:
+        print(f"{C_YELLOW}[Hygiene Warning]{C_RESET} The workspace repo does not git-ignore "
+              ".blind_gauntlet/ — run state and worktrees will appear in git status.")
+
+    run_entry.update({
+        "run_slug": run_slug,
+        "branch": branch,
+        "worktree_path": worktree_path,
+        "repo_toplevel": toplevel,
+        "worktree_created_at": time.strftime("%Y%m%d-%H%M%S"),
+    })
+    state = _load_run_state(workspace_dir)
+    state[target_file] = run_entry
+    _save_run_state(workspace_dir, state)
+    return run_entry
+
+
+# --- QUEEN'S CHAMBER: REAL MERGE TRANSACTION ---
+# checkout -B <txn> <base> ; merge --no-commit --no-ff <gauntlet branch> ; then
+# the Closers audit the merged-but-unsealed tree. A veto triggers a REAL
+# `git merge --abort`; approval seals the merge and pushes it to the run repo.
+# Everything runs with cwd=<run worktree>, so the user's primary working tree is
+# never checked out, merged, or reset.
+
+def begin_merge_transaction(worktree_path: str, txn_branch: str, base_sha: str,
+                            source_branch: str,
+                            env: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
+    """Opens a merge transaction, leaving the merge UNCOMMITTED so an abort is a
+    genuine rollback and auditors see the actual merged tree."""
+    code, output = execute_subprocess_safely(
+        ["git", "checkout", "-B", txn_branch, base_sha], cwd=worktree_path, timeout=60, env=env
+    )
+    if code != 0:
+        return False, output
+    code, output = execute_subprocess_safely(
+        ["git", "merge", "--no-commit", "--no-ff", source_branch],
+        cwd=worktree_path, timeout=60, env=env
+    )
+    if code != 0:
+        abort_merge_transaction(worktree_path, base_sha, env=env)
+        return False, output
+    return True, output
+
+
+def abort_merge_transaction(worktree_path: str, base_sha: str,
+                            env: Optional[Dict[str, str]] = None) -> None:
+    """Transactional rollback: `git merge --abort` while a merge is in progress,
+    hard reset to the recorded base otherwise (abort errors with no MERGE_HEAD)."""
+    code, _ = execute_subprocess_safely(
+        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=worktree_path, timeout=15, env=env
+    )
+    if code == 0:
+        execute_subprocess_safely(["git", "merge", "--abort"], cwd=worktree_path, timeout=60, env=env)
+    else:
+        execute_subprocess_safely(["git", "reset", "--hard", base_sha], cwd=worktree_path, timeout=60, env=env)
+
+
+def seal_merge_transaction(worktree_path: str, message: str,
+                           env: Optional[Dict[str, str]] = None) -> str:
+    """Commits the open merge and returns the sealed HEAD sha. A no-op merge
+    ("Already up to date", no MERGE_HEAD) is sealed as the base itself."""
+    code, _ = execute_subprocess_safely(
+        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=worktree_path, timeout=15, env=env
+    )
+    if code == 0:
+        commit_code, commit_out = execute_subprocess_safely(
+            ["git", "commit", "-m", message], cwd=worktree_path, timeout=60, env=env
+        )
+        if commit_code != 0:
+            raise RuntimeError(f"git commit failed while sealing merge: {commit_out.strip()}")
+    sha_code, sha_out = execute_subprocess_safely(
+        ["git", "rev-parse", "HEAD"], cwd=worktree_path, timeout=15, env=env
+    )
+    if sha_code != 0:
+        raise RuntimeError(f"git rev-parse HEAD failed after seal: {sha_out.strip()}")
+    return sha_out.strip().splitlines()[0].strip()
+
+
+def push_sealed_result(worktree_path: str, repo_url: str,
+                       env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+    """Pushes the sealed HEAD to the run repo's main branch. Credentials come
+    from gh's credential helper (which honors the injected GH_TOKEN and falls
+    back to the keyring login); the leading empty helper clears any system
+    credential manager so no GUI prompt can interpose. The URL stays plain —
+    no token material ever enters argv."""
+    return execute_subprocess_safely(
+        ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+         "push", repo_url, "HEAD:refs/heads/main"],
+        cwd=worktree_path, timeout=120, env=env,
+    )
+
+
 # --- PIPELINE STATE COORDINATOR ---
 
 class RefactorPipeline:
