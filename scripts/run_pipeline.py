@@ -250,8 +250,10 @@ class PersonaEngine:
             if is_mock:
                 # Deterministic but randomized score based on persona categories
                 score = random.randint(8, 10) if "Closer" in persona["name"] else random.randint(7, 10)
-                # If content contains code smells or warnings, dynamically adjust mock score
-                if "any" in file_content.lower() and random.random() > 0.5:
+                # If content contains code smells or warnings, dynamically adjust mock score.
+                # Word-boundary match: a bare substring check hit "many"/"company" in prose,
+                # which depressed the gauntlet mean below the 8.5 gate for ordinary files.
+                if re.search(r"\bany\b", file_content.lower()) and random.random() > 0.5:
                     score -= 2
                     findings = ["Strict typing warning: Identified potential 'any' type bypass."]
                 else:
